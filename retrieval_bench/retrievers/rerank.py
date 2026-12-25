@@ -40,7 +40,15 @@ class CrossEncoderScorer:
             ) from exc
         self._model = CrossEncoder(model_name)
         device = getattr(self._model, "device", "unknown")
-        self._identifier = f"cross-encoder:{model_name}:st={st_module.__version__}:device={device}"
+        # Best-effort: transformers records the resolved Hub commit on the config.
+        # Without it the identifier cannot tell two versions of the same model
+        # name apart, so "unknown" is recorded rather than omitting the field.
+        config = getattr(getattr(self._model, "model", None), "config", None)
+        revision = getattr(config, "_commit_hash", None) or "unknown"
+        self._identifier = (
+            f"cross-encoder:{model_name}:st={st_module.__version__}"
+            f":revision={revision}:device={device}"
+        )
 
     def identifier(self) -> str:  # pragma: no cover
         return self._identifier
