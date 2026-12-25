@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import platform
 import subprocess
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -85,6 +87,23 @@ def _dependency_versions() -> dict[str, str | None]:
     }
 
 
+def _timing(index_seconds: float, search_ms: list[float]) -> dict[str, Any]:
+    """Wall-clock timings for a run: indexing seconds and per-search milliseconds."""
+    if search_ms:
+        mean: float | None = float(numpy.mean(search_ms))
+        p50: float | None = float(numpy.percentile(search_ms, 50, method="linear"))
+        p95: float | None = float(numpy.percentile(search_ms, 95, method="linear"))
+    else:
+        mean = p50 = p95 = None
+    return {
+        "index_seconds": index_seconds,
+        "search_ms_mean": mean,
+        "search_ms_p50": p50,
+        "search_ms_p95": p95,
+        "n_searched": len(search_ms),
+    }
+
+
 def run(
     dataset: Dataset,
     retriever: Retriever,
@@ -107,14 +126,19 @@ def run(
     chunks: list[Chunk] = []
     for doc in dataset.corpus.values():
         chunks.extend(chunk(doc, chunk_size, chunk_overlap))
+    index_start = time.perf_counter()
     retriever.index(chunks)
+    index_seconds = time.perf_counter() - index_start
 
+    search_ms: list[float] = []
     run_ranked: dict[str, list[str]] = {}
     for query_id in dataset.qrels:
         query_text = dataset.queries.get(query_id)
         if query_text is None:
             continue
+        search_start = time.perf_counter()
         results = retriever.search(query_text, k_search)
+        search_ms.append((time.perf_counter() - search_start) * 1000.0)
         run_ranked[query_id] = [doc_id for doc_id, _ in results]
 
     metric_result = evaluate(run_ranked, dataset.qrels)
@@ -130,6 +154,14 @@ def run(
         "split": dataset.split,
         "encoder_identifier": getattr(retriever, "encoder_identifier", None),
         "dependency_versions": _dependency_versions(),
+        "reranker_identifier": getattr(retriever, "reranker_identifier", None),
+        "timing": _timing(index_seconds, search_ms),
+        "platform": {
+            "python": platform.python_version(),
+            "machine": platform.machine(),
+            "system": platform.system(),
+            "processor": platform.processor(),
+        },
     }
     return RunResult(
         run_id=uuid.uuid4().hex,
