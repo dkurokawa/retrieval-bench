@@ -2,14 +2,20 @@ from __future__ import annotations
 
 import argparse
 import shutil
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
+import numpy as np
 import pytest
 
-from retrieval_bench import datasets
+from retrieval_bench import cli, datasets
 from retrieval_bench.cli import _build_retriever, build_parser, main
+from retrieval_bench.retrievers import rerank
 from retrieval_bench.retrievers.dense import DenseRetriever
 from retrieval_bench.retrievers.hybrid import HybridRetriever
+from retrieval_bench.retrievers.rerank import DEFAULT_RERANK_MODEL, RerankRetriever
+from retrieval_bench.runs import connect, fetch_runs
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "tiny"
 
@@ -107,6 +113,9 @@ def _base_args(**overrides: object) -> argparse.Namespace:
         b=0.4,
         rrf_k=60,
         rrf_depth=1000,
+        rerank=False,
+        rerank_model=None,
+        rerank_depth=None,
     )
     defaults.update(overrides)
     return argparse.Namespace(**defaults)
@@ -193,3 +202,84 @@ def test_run_command_rejects_invalid_hyperparameters(extra_args: list[str]) -> N
     parser = build_parser()
     with pytest.raises(SystemExit):
         parser.parse_args(["run", "--dataset", "scifact", "--retriever", "bm25", *extra_args])
+
+
+class _StubScorer:
+    def identifier(self) -> str:
+        return "stub-scorer"
+
+    def score(self, query: str, passages: Sequence[str]) -> np.ndarray:
+        return np.zeros(len(passages))
+
+
+def test_run_with_rerank_wraps_retriever_and_records_params(
+    cached_dataset: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(rerank, "CrossEncoderScorer", lambda model_name: _StubScorer())
+    captured: dict[str, Any] = {}
+    real_run = cli.run
+
+    def spy(dataset: Any, retriever: Any, **kwargs: Any) -> Any:
+        captured["retriever"] = retriever
+        captured.update(kwargs)
+        return real_run(dataset, retriever, **kwargs)
+
+    monkeypatch.setattr(cli, "run", spy)
+    db = tmp_path / "results.duckdb"
+    exit_code = run_cli(
+        ["run", "--dataset", "scifact", "--retriever", "bm25", "--rerank", "--db", str(db)]
+    )
+    out = capsys.readouterr().out
+
+    assert exit_code == 0
+    assert isinstance(captured["retriever"], RerankRetriever)
+    assert captured["retriever_name"] == "bm25+rerank"
+    assert captured["retriever_params"]["rerank_model"] == DEFAULT_RERANK_MODEL
+    assert captured["retriever_params"]["rerank_depth"] == 100
+    assert "search_ms_mean:" in out
+
+
+def test_run_with_rerank_uses_custom_model_and_depth(
+    cached_dataset: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(rerank, "CrossEncoderScorer", lambda model_name: _StubScorer())
+    db = tmp_path / "results.duckdb"
+    run_cli(
+        [
+            "run",
+            "--dataset",
+            "scifact",
+            "--retriever",
+            "bm25",
+            "--rerank",
+            "--rerank-model",
+            "m",
+            "--rerank-depth",
+            "5",
+            "--db",
+            str(db),
+        ]
+    )
+    con = connect(db)
+    try:
+        (summary,) = fetch_runs(con)
+    finally:
+        con.close()
+    assert summary.params["rerank_model"] == "m"
+    assert summary.params["rerank_depth"] == 5
+
+
+def test_rerank_depth_must_be_positive() -> None:
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(
+            ["run", "--dataset", "scifact", "--retriever", "bm25", "--rerank-depth", "0"]
+        )
+
+
+@pytest.mark.parametrize("flag", [["--rerank-depth", "5"], ["--rerank-model", "m"]])
+def test_rerank_options_require_rerank(flag: list[str]) -> None:
+    with pytest.raises(SystemExit):
+        run_cli(["run", "--dataset", "scifact", "--retriever", "bm25", *flag])

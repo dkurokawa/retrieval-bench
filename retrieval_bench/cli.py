@@ -13,6 +13,7 @@ from retrieval_bench.retrievers.base import Retriever
 from retrieval_bench.retrievers.bm25 import BM25Retriever
 from retrieval_bench.retrievers.dense import DEFAULT_MODEL_NAME, DenseRetriever
 from retrieval_bench.retrievers.hybrid import HybridRetriever
+from retrieval_bench.retrievers.rerank import DEFAULT_RERANK_MODEL, RerankRetriever
 from retrieval_bench.runs import (
     DEFAULT_DB_PATH,
     connect,
@@ -77,12 +78,25 @@ def cmd_download(args: argparse.Namespace) -> int:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
+    if not args.rerank and (args.rerank_model is not None or args.rerank_depth is not None):
+        build_parser().error("--rerank-model/--rerank-depth require --rerank")
     dataset = datasets.load(args.dataset)
     retriever, retriever_params = _build_retriever(args)
+    retriever_name = args.retriever
+    if args.rerank:
+        rerank_model = args.rerank_model or DEFAULT_RERANK_MODEL
+        rerank_depth = args.rerank_depth if args.rerank_depth is not None else 100
+        retriever = RerankRetriever(retriever, model_name=rerank_model, depth=rerank_depth)
+        retriever_params = {
+            **retriever_params,
+            "rerank_model": rerank_model,
+            "rerank_depth": rerank_depth,
+        }
+        retriever_name = f"{args.retriever}+rerank"
     result = run(
         dataset,
         retriever,
-        retriever_name=args.retriever,
+        retriever_name=retriever_name,
         retriever_params=retriever_params,
         chunk_size=args.chunk_size,
         chunk_overlap=args.overlap,
@@ -96,6 +110,9 @@ def cmd_run(args: argparse.Namespace) -> int:
     print(f"run_id={result.run_id}")
     for metric, value in sorted(result.metrics.mean.items()):
         print(f"  {metric}: {value:.4f}")
+    search_ms_mean = result.meta.get("timing", {}).get("search_ms_mean")
+    if search_ms_mean is not None:
+        print(f"  search_ms_mean: {search_ms_mean:.1f}")
     return 0
 
 
@@ -186,6 +203,22 @@ def build_parser() -> argparse.ArgumentParser:
         default=1000,
         dest="rrf_depth",
         help="fuse only each retriever's top-N candidates for hybrid (default: 1000)",
+    )
+    p_run.add_argument(
+        "--rerank", action="store_true", help="rerank the retriever's results with a cross-encoder"
+    )
+    p_run.add_argument(
+        "--rerank-model",
+        default=None,
+        dest="rerank_model",
+        help=f"cross-encoder model name (default: {DEFAULT_RERANK_MODEL})",
+    )
+    p_run.add_argument(
+        "--rerank-depth",
+        type=_positive_int,
+        default=None,
+        dest="rerank_depth",
+        help="rerank the base retriever's top-N candidates (default: 100)",
     )
     p_run.add_argument("--db", default=str(DEFAULT_DB_PATH))
     p_run.set_defaults(func=cmd_run)

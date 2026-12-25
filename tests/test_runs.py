@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import subprocess
 from pathlib import Path
 
@@ -237,3 +238,44 @@ def test_save_run_is_all_or_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(runs_module, "_insert_run", real_insert)
     save_run(con, result)
     assert len(fetch_runs(con)) == 1
+
+
+def test_run_meta_records_timing_platform_and_no_reranker_for_plain_retriever() -> None:
+    dataset = load_dir(FIXTURE_DIR, name="tiny")
+    result = run(
+        dataset,
+        BM25Retriever(),
+        retriever_name="bm25",
+        retriever_params={},
+        chunk_size=None,
+        chunk_overlap=0,
+    )
+
+    timing = result.meta["timing"]
+    assert timing["n_searched"] == 3
+    assert timing["index_seconds"] >= 0
+    for key in ("search_ms_mean", "search_ms_p50", "search_ms_p95"):
+        assert timing[key] >= 0
+    assert timing["search_ms_p50"] <= timing["search_ms_p95"]
+    assert set(result.meta["platform"]) == {"python", "machine", "system", "processor"}
+    assert result.meta["reranker_identifier"] is None
+
+
+def test_run_timing_ms_values_are_none_when_no_queries_are_searched() -> None:
+    dataset = load_dir(FIXTURE_DIR, name="tiny")
+    empty = dataclasses.replace(dataset, qrels={})
+    result = run(
+        empty,
+        BM25Retriever(),
+        retriever_name="bm25",
+        retriever_params={},
+        chunk_size=None,
+        chunk_overlap=0,
+    )
+
+    timing = result.meta["timing"]
+    assert timing["n_searched"] == 0
+    assert timing["index_seconds"] >= 0
+    assert timing["search_ms_mean"] is None
+    assert timing["search_ms_p50"] is None
+    assert timing["search_ms_p95"] is None
