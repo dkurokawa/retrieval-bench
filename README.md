@@ -81,6 +81,25 @@ On this dataset, hybrid beats both single-method baselines on every metric, and 
 
 **Measurement environment**: Apple M4 (CPU only, no GPU), macOS 26.2 (Darwin 25.2.0), Python 3.11.14, sentence-transformers 6.1.0. Measured 2026-09-27, commit `0a52054`.
 
+## Reranking (SciFact)
+
+`--rerank` wraps any retriever: the base retriever's top `--rerank-depth` documents (default 100) are re-scored by a cross-encoder (default `cross-encoder/ms-marco-MiniLM-L-6-v2`), each document scored as the max over its chunks, and only those candidates are returned. Every run now also records per-query search latency (mean / p50 / p95) and the platform in `meta_json`.
+
+```bash
+uv run rbench run --dataset scifact --retriever hybrid --rerank --rerank-depth 100
+```
+
+Same setup as the Hybrid row above (whole documents, `test` split, 300 queries):
+
+| Retriever | nDCG@10 | MRR@10 | recall@10 | recall@100 | search ms/query (mean / p95) |
+| --------- | ------- | ------ | --------- | ---------- | ---------------------------- |
+| Hybrid | 0.6937 | 0.6563 | 0.8272 | 0.9617 | 21.7 / 76.2 |
+| Hybrid + rerank (top 100) | 0.6894 | 0.6581 | 0.8156 | 0.9617 | 586.5 / 666.7 |
+
+On SciFact this cross-encoder does not pay for itself: nDCG@10 drops slightly, MRR@10 rises slightly, and each query costs about 27× more time. The cross-encoder was trained on MS MARCO (web search) and reads scientific claims out of its domain; the 0.689 it reaches here is in line with the BM25+CE figure reported for SciFact in the BEIR paper (0.688, BM25 top-100 reranked with a 6-layer MiniLM cross-encoder; Thakur et al., 2021, Table 2). recall@100 is unchanged by construction, since reranking only reorders the top 100. Whole documents longer than the cross-encoder's 512-token window are truncated. Whether a reranking stage helps is a measurement per dataset, not a default.
+
+**Measurement environment**: Apple M4, cross-encoder and the dense query encoder on the `mps` device (corpus embeddings from the cache), macOS 27.2, Python 3.11.14, sentence-transformers 6.1.0, model revisions recorded in each run's `meta_json`. Measured 2026-12-25, commit `0cbd586`. Latency includes the base retriever's own search.
+
 ## Development
 
 ```bash
@@ -105,3 +124,5 @@ MIT — see [LICENSE](LICENSE). Dataset licenses are separate; see the table abo
 retrieval-bench は、RAG の検索段階（BM25 によるキーワード検索・埋め込みによる密検索・両者の融合であるハイブリッド検索）を、正解付きの公開ベンチマークデータ（BEIR 形式の SciFact・NFCorpus）で同じ条件で走らせ、recall・nDCG・MRR を記録して比較するツールです。データセット自体はリポジトリに含めず、`rbench download` で都度取得します。チャンクの長さや埋め込みモデルを変えたときの精度の変化を、DuckDB に記録した run 同士の比較（`rbench compare` / `rbench diff`）で再現可能な形にすることが目的で、生成モデルの回答評価や特定の業務・製品への言及は含みません。
 
 上の結果表は SciFact で実際に `rbench run` を実行して得た数値です（Apple M4 / CPU のみ / macOS 26.2、2026-09-27 計測、commit `0a52054`）。検索・採点の対象は、SciFact の質問 1109 件のうち test split の qrels に正解が載っている 300 件のみです。このデータでは、BM25・Dense 単体よりも Hybrid が全指標で上回り、Dense はチャンク長を 64 語（重なり16語）にした場合が、無分割や 256 語チャンクより高い精度になりました。
+
+`--rerank` を付けると、検索結果の上位 100 件を cross-encoder で並べ直します。SciFact では Hybrid に足しても nDCG@10 はわずかに下がり（0.6937 → 0.6894）、1 クエリあたりの時間は約 27 倍（平均 21.7 ms → 586.5 ms）になりました。この値は BEIR 論文の BM25+CE（0.688）とほぼ同じで、Web 検索で学習した cross-encoder が科学論文の領域では効きにくいことと整合します（Apple M4・mps、2026-12-25 計測、commit `0cbd586`）。
